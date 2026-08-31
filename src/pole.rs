@@ -93,8 +93,14 @@ pub struct PoleSpec {
     pub fail_angle: f64,
     pub dt: f64,
     pub fitness: FitnessKind,
-    /// Default step budget for one evaluation episode.
-    pub max_steps: usize,
+    /// Step budget for one *fitness* episode. Gruau's fitness is defined over a
+    /// 1000-step run, so the non-Markov variants keep that budget.
+    pub eval_steps: usize,
+    /// Steps a genome must hold to count as *solved*. Deliberately separate from
+    /// [`PoleSpec::eval_steps`] and identical across every variant: grading the
+    /// Markov rungs at 100k and the non-Markov rungs at their 1k fitness budget
+    /// made "solved" mean two different things on the same ladder.
+    pub solve_steps: usize,
 }
 
 impl PoleSpec {
@@ -115,7 +121,8 @@ pub static CART_POLE: PoleSpec = PoleSpec {
     fail_angle: 0.2095, // 12°
     dt: 0.02,
     fitness: FitnessKind::Steps,
-    max_steps: 100_000,
+    eval_steps: 100_000,
+    solve_steps: 100_000,
 };
 
 pub static CART_POLE_NV: PoleSpec = PoleSpec {
@@ -129,7 +136,8 @@ pub static CART_POLE_NV: PoleSpec = PoleSpec {
     fail_angle: 0.2095,
     dt: 0.02,
     fitness: FitnessKind::Gruau,
-    max_steps: 1_000,
+    eval_steps: 1_000,
+    solve_steps: 100_000,
 };
 
 pub static DOUBLE_POLE: PoleSpec = PoleSpec {
@@ -149,7 +157,8 @@ pub static DOUBLE_POLE: PoleSpec = PoleSpec {
     fail_angle: 0.628, // 36°
     dt: 0.01,
     fitness: FitnessKind::Steps,
-    max_steps: 100_000,
+    eval_steps: 100_000,
+    solve_steps: 100_000,
 };
 
 pub static DOUBLE_POLE_NV: PoleSpec = PoleSpec {
@@ -169,7 +178,8 @@ pub static DOUBLE_POLE_NV: PoleSpec = PoleSpec {
     fail_angle: 0.628,
     dt: 0.01,
     fitness: FitnessKind::Gruau,
-    max_steps: 1_000,
+    eval_steps: 1_000,
+    solve_steps: 100_000,
 };
 
 // ---------------------------------------------------------------------------
@@ -317,9 +327,9 @@ impl CartPole {
     /// Score this run. Always strictly positive: eevee's `population_alloc`
     /// divides by a species' mean fitness, so a zero would corrupt slot
     /// allocation for the whole generation.
-    pub fn fitness(&self, max_steps: usize) -> f64 {
+    pub fn fitness(&self, eval_steps: usize) -> f64 {
         let raw = match self.spec.fitness {
-            FitnessKind::Steps => self.steps as f64 / max_steps as f64,
+            FitnessKind::Steps => self.steps as f64 / eval_steps as f64,
             FitnessKind::Gruau => {
                 let f1 = self.steps as f64 / 1000.0;
                 let f2 = if self.steps < GRUAU_WINDOW {
@@ -389,17 +399,18 @@ where
 pub struct PoleScenario<NN> {
     pub spec: &'static PoleSpec,
     pub trials: usize,
-    pub max_steps: usize,
+    /// Fitness-episode budget, not the solve criterion.
+    pub eval_steps: usize,
     pub squash: Squash,
     _nn: PhantomData<fn() -> NN>,
 }
 
 impl<NN> PoleScenario<NN> {
-    pub fn new(spec: &'static PoleSpec, trials: usize, max_steps: usize, squash: Squash) -> Self {
+    pub fn new(spec: &'static PoleSpec, trials: usize, eval_steps: usize, squash: Squash) -> Self {
         Self {
             spec,
             trials,
-            max_steps,
+            eval_steps,
             squash,
             _nn: PhantomData,
         }
@@ -433,7 +444,7 @@ where
                     CartPole::randomized(self.spec, &mut rng)
                 };
                 let mut network: NN = genome.network();
-                play(sim, &mut network, σ, self.squash, self.max_steps).fitness(self.max_steps)
+                play(sim, &mut network, σ, self.squash, self.eval_steps).fitness(self.eval_steps)
             })
             .sum();
         total / self.trials as f64
@@ -565,6 +576,8 @@ mod test {
         8.334_092_674_682_41,
     ];
 
+    const SPECS: [&PoleSpec; 4] = [&CART_POLE, &CART_POLE_NV, &DOUBLE_POLE, &DOUBLE_POLE_NV];
+
     fn gains_for(spec: &PoleSpec) -> [f64; STATE] {
         if spec.poles.len() == 1 {
             SINGLE_GAINS
@@ -634,7 +647,7 @@ mod test {
 
     #[test]
     fn sense_is_normalized_and_sized() {
-        for spec in [&CART_POLE, &CART_POLE_NV, &DOUBLE_POLE, &DOUBLE_POLE_NV] {
+        for spec in SPECS {
             let sim = CartPole::canonical(spec);
             let mut buf = vec![0.0; spec.inputs()];
             sim.sense(&mut buf);
@@ -683,9 +696,43 @@ mod test {
         );
     }
 
+    /// Every rung must be graded at the same bar, and a fitness episode must
+    /// never be allowed to run past the budget its fitness is defined over.
+    #[test]
+    fn every_spec_is_graded_at_the_same_bar() {
+        for spec in SPECS {
+            assert!(
+                spec.eval_steps <= spec.solve_steps,
+                "{}: eval budget {} exceeds solve bar {}",
+                spec.name,
+                spec.eval_steps,
+                spec.solve_steps
+            );
+            assert_eq!(
+                100_000, spec.solve_steps,
+                "{}: solve bar must match every other rung",
+                spec.name
+            );
+        }
+    }
+
+    /// Steps fitness is a fraction of the budget, so it must land in (0, 1].
+    #[test]
+    fn steps_fitness_is_normalized() {
+        let spec = &DOUBLE_POLE;
+        let mut sim = CartPole::canonical(spec);
+        drive(&mut sim, &gains_for(spec), |_| 0.0, 500);
+        let f = sim.fitness(spec.eval_steps);
+        assert!(f > 0.0 && f <= 1.0, "fitness {f} outside (0, 1]");
+
+        let mut full = CartPole::canonical(spec);
+        drive(&mut full, &gains_for(spec), |_| 0.0, spec.eval_steps);
+        assert_eq!(1.0, full.fitness(spec.eval_steps));
+    }
+
     #[test]
     fn fitness_is_strictly_positive() {
-        for spec in [&CART_POLE, &CART_POLE_NV, &DOUBLE_POLE, &DOUBLE_POLE_NV] {
+        for spec in SPECS {
             let sim = CartPole::canonical(spec);
             assert!(sim.fitness(1_000) > 0.0, "{}", spec.name);
         }

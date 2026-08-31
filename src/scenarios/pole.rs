@@ -7,6 +7,9 @@
 //! eevee-eval config/double-pole.yaml     # rung 5 — 6 inputs
 //! eevee-eval config/double-pole-nv.yaml  # rung 6 — 3 inputs, EVA-10
 //! ```
+//!
+//! Every rung is graded at the same bar — [`PoleSpec::solve_steps`] — regardless
+//! of the budget its fitness happens to be defined over.
 
 use crate::{
     pole::{
@@ -27,11 +30,17 @@ use eevee::{
     Connection, Genome, Network, SerializeFile, ToNetwork,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    fs::{create_dir_all, File, OpenOptions},
+    io::{BufWriter, Write},
+    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 type C = WConnection;
+
+/// Sentinel for "not recorded" in the atomics below.
+const UNSET: usize = usize::MAX;
 
 // ---------------------------------------------------------------------------
 // Scenario-specific CLI args
@@ -43,9 +52,14 @@ struct PoleArgs {
     /// the default of 1 reproduces the published benchmark exactly.
     #[arg(long, default_value_t = 1)]
     trials: usize,
-    /// Step budget for one episode. Defaults to the variant's own budget.
+    /// Step budget for one *fitness* episode. Defaults to the variant's own —
+    /// 1000 for the Gruau variants, whose fitness is defined over that length.
     #[arg(long)]
-    max_steps: Option<usize>,
+    eval_steps: Option<usize>,
+    /// Steps a genome must hold to count as solved. Defaults to 100_000 for
+    /// every variant; overriding it makes results incomparable across rungs.
+    #[arg(long)]
+    solve_steps: Option<usize>,
     /// Repeat the whole evolution N times and report success rate and median
     /// generations-to-solution. A single run says very little about a
     /// stochastic algorithm; this is the regression signal.
@@ -54,23 +68,162 @@ struct PoleArgs {
     /// Skip the 625-condition generalisation test on a solved champion.
     #[arg(long, default_value_t = false)]
     no_generalize: bool,
+    /// Skip writing per-generation trace CSVs.
+    #[arg(long, default_value_t = false)]
+    no_trace: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Trace output
+// ---------------------------------------------------------------------------
+
+/// Per-generation CSV, one file per run.
+///
+/// Flushed every row on purpose: these runs take hours, and a job that is killed
+/// partway through should still leave analysable data behind.
+struct Trace(RefCell<Option<BufWriter<File>>>);
+
+impl Trace {
+    fn new(dir: &str, run: usize, enabled: bool) -> Self {
+        if !enabled {
+            return Self(RefCell::new(None));
+        }
+        let path = Path::new(dir).join(format!("trace-run{run}.csv"));
+        let file = create_dir_all(dir)
+            .and_then(|_| File::create(&path))
+            .map(BufWriter::new);
+        match file {
+            Ok(mut w) => {
+                let _ = writeln!(
+                    w,
+                    "run,generation,best_fitness,species_live,species_total,champ_nodes,champ_conns"
+                );
+                Self(RefCell::new(Some(w)))
+            }
+            Err(e) => {
+                eprintln!(
+                    "could not open {}: {e} — continuing without a trace",
+                    path.display()
+                );
+                Self(RefCell::new(None))
+            }
+        }
+    }
+
+    fn row(&self, run: usize, gen: usize, fit: f64, live: usize, total: usize, n: usize, c: usize) {
+        if let Some(w) = self.0.borrow_mut().as_mut() {
+            let _ = writeln!(w, "{run},{gen},{fit},{live},{total},{n},{c}");
+            let _ = w.flush();
+        }
+    }
+}
+
+/// One row per run, appended as each finishes.
+#[allow(clippy::too_many_arguments)]
+fn write_summary_row(
+    dir: &str,
+    run: usize,
+    solved: bool,
+    generation: Option<usize>,
+    evaluations: Option<usize>,
+    general: Option<usize>,
+    nodes: usize,
+    conns: usize,
+) {
+    let path = Path::new(dir).join("summary.csv");
+    let fresh = !path.exists();
+    let Ok(mut w) =
+        create_dir_all(dir).and_then(|_| OpenOptions::new().create(true).append(true).open(&path))
+    else {
+        eprintln!("could not open {}", path.display());
+        return;
+    };
+    if fresh {
+        let _ = writeln!(
+            w,
+            "run,solved,generation,evaluations,generalization,generalization_pass,champ_nodes,champ_conns"
+        );
+    }
+    let fmt = |v: Option<usize>| v.map(|n| n.to_string()).unwrap_or_default();
+    let pass = general
+        .map(|n| (n >= GENERALIZATION_PASS).to_string())
+        .unwrap_or_default();
+    let _ = writeln!(
+        w,
+        "{run},{solved},{},{},{},{pass},{nodes},{conns}",
+        fmt(generation),
+        fmt(evaluations),
+        fmt(general)
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Solve reporting
 // ---------------------------------------------------------------------------
 
-/// Generation a run solved on, or `usize::MAX` while unsolved. Written by the
+/// Generation a run solved on, and its generalisation score. Written by the
 /// solve hook, read once the run returns.
-static SOLVED_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static SOLVED_AT: AtomicUsize = AtomicUsize::new(UNSET);
+static GENERALIZED: AtomicUsize = AtomicUsize::new(UNSET);
+static CHAMP_NODES: AtomicUsize = AtomicUsize::new(0);
+static CHAMP_CONNS: AtomicUsize = AtomicUsize::new(0);
 
-/// A hook that replays the champion from the canonical start each generation and
-/// stops as soon as it holds the full budget.
+fn reset_run_state() {
+    SOLVED_AT.store(UNSET, Ordering::Relaxed);
+    GENERALIZED.store(UNSET, Ordering::Relaxed);
+    CHAMP_NODES.store(0, Ordering::Relaxed);
+    CHAMP_CONNS.store(0, Ordering::Relaxed);
+}
+
+fn live_species<C2: Connection, G: Genome<C2>>(stats: &Stats<'_, C2, G>) -> (usize, usize) {
+    let total = stats.species.len();
+    let live = stats
+        .species
+        .iter()
+        .filter(|s| !s.members.is_empty())
+        .count();
+    (live, total)
+}
+
+/// Records one CSV row per generation.
+fn trace_hook<G>(trace: Trace, run: usize) -> Hook<C, G>
+where
+    G: Genome<C>,
+{
+    Box::new(move |stats: &mut Stats<C, G>| {
+        if let Some((genome, fit)) = stats.fittest() {
+            let (live, total) = live_species(stats);
+            // Recorded every generation, not just on solve: how large the
+            // topology grew before stalling is the interesting part of a run
+            // that never solves.
+            CHAMP_NODES.store(genome.node_count(), Ordering::Relaxed);
+            CHAMP_CONNS.store(genome.connections().len(), Ordering::Relaxed);
+            trace.row(
+                run,
+                stats.generation,
+                *fit,
+                live,
+                total,
+                genome.node_count(),
+                genome.connections().len(),
+            );
+        }
+        ControlFlow::Continue(())
+    })
+}
+
+/// Replays the champion from the canonical start each generation and stops as
+/// soon as it holds `solve_steps`, then reports generalisation.
 ///
 /// Deliberately not `until_fitness`: under the Gruau fitness a short but very
 /// smooth run can outscore a long one, so a fitness threshold is not a
 /// trustworthy stand-in for "balanced".
-fn solve_hook<G, NN>(spec: &'static PoleSpec, squash: Squash, steps: usize) -> Hook<C, G>
+fn solve_hook<G, NN>(
+    spec: &'static PoleSpec,
+    squash: Squash,
+    solve_steps: usize,
+    generalize: bool,
+) -> Hook<C, G>
 where
     G: Genome<C> + ToNetwork<NN, C>,
     NN: Network,
@@ -79,15 +232,35 @@ where
         let Some((genome, _)) = stats.fittest() else {
             return ControlFlow::Continue(());
         };
-        if balances::<C, G, NN, _>(genome, &steep_sigmoid, squash, spec, steps) {
-            SOLVED_AT.store(stats.generation, Ordering::Relaxed);
+        if !balances::<C, G, NN, _>(genome, &steep_sigmoid, squash, spec, solve_steps) {
+            return ControlFlow::Continue(());
+        }
+
+        SOLVED_AT.store(stats.generation, Ordering::Relaxed);
+
+        if generalize {
+            let n = generalization::<C, G, NN, _>(genome, &steep_sigmoid, squash, spec);
+            GENERALIZED.store(n, Ordering::Relaxed);
+            eprintln!(
+                "{}: balanced {} steps in generation {}  generalisation {}/{} ({})",
+                spec.name,
+                solve_steps,
+                stats.generation,
+                n,
+                GENERALIZATION_TRIALS,
+                if n >= GENERALIZATION_PASS {
+                    "pass"
+                } else {
+                    "FAIL"
+                }
+            );
+        } else {
             eprintln!(
                 "{}: balanced {} steps in generation {}",
-                spec.name, steps, stats.generation
+                spec.name, solve_steps, stats.generation
             );
-            return ControlFlow::Break(());
         }
-        ControlFlow::Continue(())
+        ControlFlow::Break(())
     })
 }
 
@@ -131,15 +304,19 @@ fn benchmark<G, NN>(
     squash: Squash,
     args: &PoleArgs,
     common: &CommonArgs,
-    steps: usize,
+    dir: &str,
+    eval_steps: usize,
+    solve_steps: usize,
 ) where
     G: Genome<C> + ToNetwork<NN, C> + Clone + Send + 'static,
     NN: Network,
 {
     let mut solved = Vec::new();
+    let mut generalised = 0usize;
 
     for run in 0..args.runs {
-        SOLVED_AT.store(usize::MAX, Ordering::Relaxed);
+        eprintln!("--- {} run {}/{} ---", spec.name, run + 1, args.runs);
+        reset_run_state();
         let generation = Cell::new(0usize);
 
         let cap: Hook<C, G> = {
@@ -154,60 +331,64 @@ fn benchmark<G, NN>(
             })
         };
 
-        let (species, _) = evolve(
-            PoleScenario::<NN>::new(spec, args.trials, steps, squash),
+        // Trace before solve, so the solving generation is still recorded.
+        let hooks = vec![
+            trace_hook::<G>(Trace::new(dir, run, !args.no_trace), run),
+            solve_hook::<G, NN>(spec, squash, solve_steps, !args.no_generalize),
+            cap,
+        ];
+
+        evolve(
+            PoleScenario::<NN>::new(spec, args.trials, eval_steps, squash),
             |(i, o)| population_init::<C, G>(i, o, common.population),
             steep_sigmoid as fn(f64) -> f64,
             default_rng(),
-            EvolutionHooks::new(vec![solve_hook::<G, NN>(spec, squash, steps), cap]),
+            EvolutionHooks::new(hooks),
             common.evolution_config(),
         );
 
         let at = SOLVED_AT.load(Ordering::Relaxed);
-        if at == usize::MAX {
+        let general = match GENERALIZED.load(Ordering::Relaxed) {
+            UNSET => None,
+            n => Some(n),
+        };
+        let nodes = CHAMP_NODES.load(Ordering::Relaxed);
+        let conns = CHAMP_CONNS.load(Ordering::Relaxed);
+
+        if at == UNSET {
             eprintln!("run {}/{}: unsolved", run + 1, args.runs);
+            write_summary_row(dir, run, false, None, None, None, nodes, conns);
             continue;
         }
         solved.push(at);
-
-        let general = if args.no_generalize {
-            None
-        } else {
-            species
-                .iter()
-                .flat_map(|s| s.members.iter())
-                .max_by(|(_, l), (_, r)| l.total_cmp(r))
-                .map(|(g, _)| generalization::<C, G, NN, _>(g, &steep_sigmoid, squash, spec))
-        };
-        match general {
-            Some(n) => eprintln!(
-                "run {}/{}: solved at generation {}  generalisation {}/{} ({})",
-                run + 1,
-                args.runs,
-                at,
-                n,
-                GENERALIZATION_TRIALS,
-                if n >= GENERALIZATION_PASS {
-                    "pass"
-                } else {
-                    "FAIL"
-                }
-            ),
-            None => eprintln!("run {}/{}: solved at generation {}", run + 1, args.runs, at),
+        if general.is_some_and(|n| n >= GENERALIZATION_PASS) {
+            generalised += 1;
         }
+        write_summary_row(
+            dir,
+            run,
+            true,
+            Some(at),
+            Some((at + 1) * common.population),
+            general,
+            nodes,
+            conns,
+        );
     }
 
     solved.sort_unstable();
-    let median = solved
-        .get(solved.len() / 2)
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "-".into());
+    let stat = |v: Option<&usize>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
     eprintln!(
-        "\n{}: solved {}/{} runs  median generations {}",
+        "\n{}: solved {}/{}  generalised {}/{}\n  generations min {} median {} max {}\n  traces in {}",
         spec.name,
         solved.len(),
         args.runs,
-        median
+        generalised,
+        args.runs,
+        stat(solved.first()),
+        stat(solved.get(solved.len() / 2)),
+        stat(solved.last()),
+        dir,
     );
 }
 
@@ -227,25 +408,29 @@ fn launch<G, NN>(
 {
     let args =
         PoleArgs::parse_from(std::iter::once(spec.name).chain(extra.iter().map(String::as_str)));
-    let steps = args.max_steps.unwrap_or(spec.max_steps);
+    let eval_steps = args.eval_steps.unwrap_or(spec.eval_steps);
+    let solve_steps = args.solve_steps.unwrap_or(spec.solve_steps);
 
     if args.runs > 1 {
-        return benchmark::<G, NN>(spec, squash, &args, &common, steps);
+        return benchmark::<G, NN>(spec, squash, &args, &common, dir, eval_steps, solve_steps);
     }
 
-    SOLVED_AT.store(usize::MAX, Ordering::Relaxed);
+    reset_run_state();
     let watch_fn: Option<Box<WatchFn<G>>> = common.watch.then(|| {
-        Box::new(move |genome: &G| run_exhibition::<C, G, NN>(genome, spec, squash, steps))
+        Box::new(move |genome: &G| run_exhibition::<C, G, NN>(genome, spec, squash, solve_steps))
             as Box<WatchFn<G>>
     });
 
     crate::run(
-        PoleScenario::<NN>::new(spec, args.trials, steps, squash),
+        PoleScenario::<NN>::new(spec, args.trials, eval_steps, squash),
         dir,
         common,
         steep_sigmoid as fn(f64) -> f64,
         watch_fn,
-        vec![solve_hook::<G, NN>(spec, squash, steps)],
+        vec![
+            trace_hook::<G>(Trace::new(dir, 0, !args.no_trace), 0),
+            solve_hook::<G, NN>(spec, squash, solve_steps, !args.no_generalize),
+        ],
     );
 }
 
