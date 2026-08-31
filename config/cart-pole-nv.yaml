@@ -1,0 +1,10 @@
+# Rung 4 — single pole, velocities withheld.
+# First rung that cannot be solved without recurrence: the network has to
+# recover ẋ and θ̇ from a position-only history.
+package: cart-pole-nv
+dir: ./eval/cart-pole-nv
+until_generation: 500
+population: 150
+report_every: 5
+watch: false
+extra: "--trials 1"

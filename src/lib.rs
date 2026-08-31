@@ -1,12 +1,12 @@
 #![allow(mixed_script_confusables)]
 #![allow(confusable_idents)]
 
+pub mod pole;
 pub mod scenarios;
 pub mod tetris;
 
 use core::ops::ControlFlow;
 use eevee::{
-    activate::relu,
     genome::Genome,
     population::population_init,
     random::default_rng,
@@ -212,6 +212,7 @@ pub fn run<
     scenario: S,
     dir: &str,
     args: CommonArgs,
+    σ: fn(f64) -> f64,
     watch_fn: Option<Box<WatchFn<G>>>,
     extra_hooks: Vec<Hook<C, G>>,
 ) {
@@ -305,7 +306,7 @@ pub fn run<
     evolve(
         scenario,
         |_| init,
-        relu as fn(f64) -> f64,
+        σ,
         default_rng(),
         EvolutionHooks::new(hooks),
         config,

@@ -1,0 +1,15 @@
+# Rung 6 — double pole, velocities withheld (EVA-10).
+# The canonical NEAT speciation benchmark. Scored with Gruau's two-term fitness
+# so a network cannot "solve" it by thrashing the cart, and a solved champion is
+# then put through the 625-condition generalisation test.
+#
+# For the regression signal, run it repeatedly:
+#   extra: "--trials 1 --runs 20"
+package: double-pole-nv
+dir: ./eval/double-pole-nv
+until_generation: 1000
+population: 150
+report_every: 10
+watch: false
+specie_threshold: 3.0
+extra: "--trials 1"

@@ -1,0 +1,14 @@
+# Rung 3 — single pole, all velocities observable.
+#
+# A smoke test, not a challenge: this validates the physics, the episode loop
+# and the plumbing. Expect it to be solved in generation 0 — eevee's
+# `population_init` seeds every genome identically with all weights at 1.0, and
+# that one network already balances this variant. The ladder's first rung with
+# real evolutionary content is cart-pole-nv.
+package: cart-pole
+dir: ./eval/cart-pole
+until_generation: 100
+population: 150
+report_every: 1
+watch: false
+extra: "--trials 1"

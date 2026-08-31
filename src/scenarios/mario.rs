@@ -327,7 +327,9 @@ pub fn run(dir: &str, common: CommonArgs, extra: Vec<String>) {
     });
 
     let watch_fn: Option<Box<WatchFn<G>>> = if watch {
-        Some(Box::new(move |genome| run_exhibition::<_, _, NN>(genome.clone())))
+        Some(Box::new(move |genome| {
+            run_exhibition::<_, _, NN>(genome.clone())
+        }))
     } else {
         None
     };
@@ -336,6 +338,7 @@ pub fn run(dir: &str, common: CommonArgs, extra: Vec<String>) {
         MarioScenario::new(max_frames),
         dir,
         common,
+        relu as fn(f64) -> f64,
         watch_fn,
         if watch { vec![watch_hook] } else { vec![] },
     );

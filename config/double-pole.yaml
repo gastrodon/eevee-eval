@@ -1,0 +1,9 @@
+# Rung 5 — two poles of different lengths, all velocities observable.
+# Coupled dynamics on two timescales; harder control, still fully observable.
+package: double-pole
+dir: ./eval/double-pole
+until_generation: 500
+population: 150
+report_every: 5
+watch: false
+extra: "--trials 1"
