@@ -301,6 +301,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 name = "eevee"
 version = "0.2.0"
 dependencies = [
+ "eevee-macros",
  "find-fold",
  "fxhash",
  "paste",
@@ -327,6 +328,15 @@ dependencies = [
  "rayon",
  "serde",
  "serde_yaml",
+]
+
+[[package]]
+name = "eevee-macros"
+version = "0.2.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]

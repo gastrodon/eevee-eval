@@ -130,7 +130,11 @@ impl TetrisEngine for CEngine {
 // Exhibition game (--watch)
 // ---------------------------------------------------------------------------
 
-fn run_exhibition_game<C: Connection, G: Genome<C>, NN: Network + FromGenome<C, G>>(genome: G, seed: u16, level: u8) {
+fn run_exhibition_game<C: Connection, G: Genome<C>, NN: Network + FromGenome<C, G>>(
+    genome: G,
+    seed: u16,
+    level: u8,
+) {
     let mut engine = CEngine::new_game(seed, level);
     let mut network: NN = genome.network();
     let mut sense = [0.0f64; BOARD_SIZE];
@@ -182,6 +186,7 @@ pub fn run(dir: &str, common: CommonArgs, extra: Vec<String>) {
         TetrisScenario::<CEngine>::new(level, games, seed),
         dir,
         common,
+        relu as fn(f64) -> f64,
         watch_fn,
         if watch { vec![watch_hook] } else { vec![] },
     );

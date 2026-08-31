@@ -1,0 +1,18 @@
+# Rung 6 — double pole, velocities withheld (EVA-10).
+#
+# The canonical NEAT speciation benchmark. Scored with Gruau's two-term fitness
+# over a 1000-step episode so a network cannot "solve" it by thrashing the cart;
+# graded at the same 100_000-step bar as every other rung, then put through the
+# 625-condition generalisation test.
+#
+# Currently unsolved — 1000 generations sat flat at fitness 0.015 with a single
+# live species. Kept runnable so the trace CSVs can be compared against the rungs
+# that do solve.
+package: double-pole-nv
+dir: ./eval/double-pole-nv
+until_generation: 1000
+population: 150
+report_every: 10
+watch: false
+specie_threshold: 3.0
+extra: "--trials 1 --runs 20"

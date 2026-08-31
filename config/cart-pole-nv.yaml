@@ -1,0 +1,17 @@
+# Rung 4 — single pole, velocities withheld.
+#
+# First rung that cannot be solved without recurrence: the network has to recover
+# ẋ and θ̇ from a position-only history. Fitness is Gruau's, defined over a
+# 1000-step episode, but the solve bar is 100_000 steps like every other rung.
+#
+# Benchmark run (hours): writes eval/cart-pole-nv/trace-run{0..19}.csv and
+# summary.csv. Note this previously "solved" at generation 219 against a
+# 1000-step bar; at the corrected 100_000-step bar it may take far longer or not
+# solve at all.
+package: cart-pole-nv
+dir: ./eval/cart-pole-nv
+until_generation: 2000
+population: 150
+report_every: 10
+watch: false
+extra: "--trials 1 --runs 20"

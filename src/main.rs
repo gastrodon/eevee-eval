@@ -1,5 +1,12 @@
 fn main() {
     eevee_eval::cli_run(&[
+        ("cart-pole", eevee_eval::scenarios::pole::cart_pole),
+        ("cart-pole-nv", eevee_eval::scenarios::pole::cart_pole_nv),
+        ("double-pole", eevee_eval::scenarios::pole::double_pole),
+        (
+            "double-pole-nv",
+            eevee_eval::scenarios::pole::double_pole_nv,
+        ),
         ("nes-mario", eevee_eval::scenarios::mario::run),
         ("tetris-c", eevee_eval::scenarios::c::run),
         ("tic-tac-toe", eevee_eval::scenarios::board_game::ttt::run),
